@@ -575,10 +575,16 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, "text/plain; charset=utf-8", "not found")
 
 
+class Server(ThreadingHTTPServer):
+    # Windows 下 SO_REUSEADDR 允许多个进程绑定同一端口，导致请求随机落到旧实例；
+    # 关掉它，重复启动时会正常报「端口已被占用」。
+    allow_reuse_address = os.name != "nt"
+
+
 def main():
     url = f"http://{HOST}:{PORT}/"
     try:
-        server = ThreadingHTTPServer((HOST, PORT), Handler)
+        server = Server((HOST, PORT), Handler)
     except OSError:
         print(f"端口 {PORT} 已被占用，可能程序已经在运行，正在打开浏览器…")
         webbrowser.open(url)
