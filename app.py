@@ -29,6 +29,8 @@ DEFAULT_CONFIG = {
     "proxy": "http://127.0.0.1:6864",
     "outdir": os.path.join(BASE, "downloads"),
     "format": "bv*+ba/best",
+    "cookies_browser": "",
+    "cookies_file": "",
 }
 
 _JOBS = []
@@ -57,6 +59,17 @@ _PREVIEW_CACHE = {}
 _PREVIEW_LOCK = threading.Lock()
 
 
+def auth_args(cfg):
+    """登录态参数：优先用浏览器 cookies，其次 cookies.txt。"""
+    browser = (cfg.get("cookies_browser") or "").strip()
+    if browser:
+        return ["--cookies-from-browser", browser]
+    path = (cfg.get("cookies_file") or "").strip()
+    if path and os.path.isfile(path):
+        return ["--cookies", path]
+    return []
+
+
 def preview_info(url):
     """解析视频标题、时长和封面地址，结果按链接缓存。"""
     with _PREVIEW_LOCK:
@@ -71,6 +84,7 @@ def preview_info(url):
     cmd = [
         ytdlp,
         "--proxy", cfg.get("proxy", ""),
+        *auth_args(cfg),
         "--dump-single-json",
         "--skip-download",
         "--no-playlist",
@@ -192,6 +206,7 @@ def _run_job(job):
     cmd = [
         ytdlp,
         "--proxy", cfg.get("proxy", ""),
+        *auth_args(cfg),
         "--no-playlist",
         "--no-colors",
         "--newline",
@@ -291,6 +306,7 @@ def _run_frame(job):
         cmd = [
             ytdlp,
             "--proxy", cfg.get("proxy", ""),
+            *auth_args(cfg),
             "-f", "bv*",
             "--download-sections", f"*{start:.2f}-{start + 10:.2f}",
             "--force-keyframes-at-cuts",
@@ -434,6 +450,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "error": str(exc)})
             return
 
+        if path == "/api/card-thumb":
+            jid = (parse_qs(parsed.query).get("id") or [""])[0]
+            with _LOCK:
+                job = next((j for j in _JOBS if j["id"] == jid and j.get("file")), None)
+            fp = (job or {}).get("file", "")
+            if not fp or not fp.lower().endswith(".jpg") or not os.path.isfile(fp):
+                self._send(404, "text/plain; charset=utf-8", "not found")
+                return
+            with open(fp, "rb") as f:
+                data = f.read()
+            self._send(200, "image/jpeg", data)
+            return
+
         if path == "/api/thumb":
             src = (parse_qs(parsed.query).get("src") or [""])[0]
             if not re.match(r"^https?://", src, re.I):
@@ -506,6 +535,9 @@ class Handler(BaseHTTPRequestHandler):
                 val = (body.get(key) or "").strip()
                 if val:
                     cfg[key] = val
+            for key in ("cookies_browser", "cookies_file"):
+                if key in body:
+                    cfg[key] = (body.get(key) or "").strip()
             save_config(cfg)
             self._json({"ok": True, "config": cfg})
             return

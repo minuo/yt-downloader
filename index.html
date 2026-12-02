@@ -28,12 +28,13 @@
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 10px var(--ok); }
   .brand small { color: var(--muted); font-weight: 400; font-size: 12px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
-  textarea, input {
+  textarea, input, select {
     width: 100%; background: #10131a; color: var(--text);
     border: 1px solid var(--line); border-radius: 8px;
     padding: 10px 12px; font: inherit; outline: none; resize: vertical;
   }
-  textarea:focus, input:focus { border-color: var(--accent); }
+  textarea:focus, input:focus, select:focus { border-color: var(--accent); }
+  .hint-line { color: var(--muted); font-size: 11px; margin-top: 6px; }
   .row { display: flex; align-items: center; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
   .row .hint { color: var(--muted); font-size: 12px; flex: 1; }
   button {
@@ -143,6 +144,19 @@
     <div class="field"><label>代理</label><input id="cfgProxy" placeholder="留空则直连"></div>
     <div class="field"><label>保存目录</label><input id="cfgOutdir"></div>
     <div class="field"><label>格式</label><input id="cfgFormat"></div>
+    <div class="field"><label>YouTube 登录态</label>
+      <select id="cfgCookiesBrowser">
+        <option value="">不使用</option>
+        <option value="chrome">Chrome</option>
+        <option value="edge">Edge</option>
+        <option value="firefox">Firefox</option>
+        <option value="brave">Brave</option>
+      </select>
+      <div class="hint-line">遇到「Sign in to confirm you're not a bot」时，选你已登录 YouTube 的浏览器</div>
+    </div>
+    <div class="field"><label>或 cookies.txt 路径</label><input id="cfgCookiesFile" placeholder="留空则不使用">
+      <div class="hint-line">Windows 上新版 Chrome/Edge 的 Cookie 被加密，通常读不出来；建议用「Get cookies.txt LOCALLY」扩展导出 youtube.com 的 cookies.txt 后填在这里</div>
+    </div>
     <div class="row"><button id="saveCfg" class="primary">保存</button></div>
   </details>
 
@@ -301,6 +315,10 @@ function makeCard() {
   el.querySelector('.thumb').onclick = async () => {
     const job = el.__job;
     if (!job) return;
+    if (job.mode === 'frame' && job.status === 'done' && job.file) {
+      window.open('/api/card-thumb?id=' + encodeURIComponent(job.id), '_blank');
+      return;
+    }
     const d = await api('/api/save-thumb', { url: job.url });
     toast(d.ok ? '封面已保存：' + d.name : '封面保存失败：' + (d.error || ''));
   };
@@ -315,7 +333,15 @@ function updateCard(el, job) {
 
   const img = el.querySelector('.thumb');
   const info = thumbCache.get(job.url);
-  if (info && info.thumbnail) {
+  const isFrameDone = job.mode === 'frame' && job.status === 'done' && job.file;
+  if (isFrameDone) {
+    if (img.dataset.src !== 'job:' + job.id) {
+      img.dataset.src = 'job:' + job.id;
+      img.src = '/api/card-thumb?id=' + encodeURIComponent(job.id);
+      img.classList.add('on');
+      img.title = '点击查看截取的画面';
+    }
+  } else if (info && info.thumbnail) {
     if (img.dataset.src !== info.thumbnail) {
       img.dataset.src = info.thumbnail;
       img.src = '/api/thumb?src=' + encodeURIComponent(info.thumbnail);
@@ -360,6 +386,8 @@ async function refresh() {
       $('cfgProxy').value = data.config.proxy || '';
       $('cfgOutdir').value = data.config.outdir || '';
       $('cfgFormat').value = data.config.format || '';
+      $('cfgCookiesBrowser').value = data.config.cookies_browser || '';
+      $('cfgCookiesFile').value = data.config.cookies_file || '';
       $('bm').setAttribute('href', bookmarklet(data.port, 'video'));
       $('bmAudio').setAttribute('href', bookmarklet(data.port, 'audio'));
     }
@@ -423,7 +451,9 @@ $('saveCfg').onclick = async () => {
   const data = await api('/api/config', {
     proxy: $('cfgProxy').value,
     outdir: $('cfgOutdir').value,
-    format: $('cfgFormat').value
+    format: $('cfgFormat').value,
+    cookies_browser: $('cfgCookiesBrowser').value,
+    cookies_file: $('cfgCookiesFile').value
   });
   toast('设置已保存');
   $('cfgHint').textContent = data.config.proxy ? '代理 ' + data.config.proxy : '直连';
