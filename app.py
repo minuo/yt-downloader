@@ -17,11 +17,12 @@ import urllib.request
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE, "config.json")
 INDEX_PATH = os.path.join(BASE, "index.html")
+UPLOAD_DIR = os.path.join(BASE, "uploads")
 HOST = "127.0.0.1"
 PORT = 8765
 
@@ -32,6 +33,13 @@ DEFAULT_CONFIG = {
     "cookies_browser": "",
     "cookies_file": "",
 }
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v"}
+# 可作为音频源的本地文件类型
+SOURCE_EXTS = VIDEO_EXTS | {".mp3", ".m4a", ".aac", ".flac", ".wav"}
+# 这些音轨可以直接复制进 mp4；其余（如 opus）转 aac，避免封装失败
+AUDIO_COPY_OK = {"aac", "mp3", "alac", "ac3", "eac3"}
 
 _JOBS = []
 _QUEUE = []
@@ -164,6 +172,37 @@ def save_thumbnail(url):
     return path
 
 
+def probe_media(path):
+    """读取时长、画面尺寸和音频编码；失败时返回空值。"""
+    info = {"duration": 0.0, "width": 0, "height": 0, "acodec": ""}
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return info
+    try:
+        res = subprocess.run(
+            [ffprobe, "-v", "error",
+             "-show_entries", "stream=codec_type,codec_name,width,height",
+             "-show_entries", "format=duration",
+             "-of", "json", path],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=30,
+        )
+        data = json.loads(res.stdout or "{}")
+    except Exception:
+        return info
+    try:
+        info["duration"] = float((data.get("format") or {}).get("duration") or 0)
+    except (TypeError, ValueError):
+        pass
+    for s in data.get("streams") or []:
+        if s.get("codec_type") == "video" and not info["width"]:
+            info["width"] = int(s.get("width") or 0)
+            info["height"] = int(s.get("height") or 0)
+        elif s.get("codec_type") == "audio" and not info["acodec"]:
+            info["acodec"] = (s.get("codec_name") or "").lower()
+    return info
+
+
 def add_jobs(raw_text, mode="video"):
     """把一段文本里的链接全部加入队列，返回新增任务的 id 列表。"""
     mode = "audio" if mode == "audio" else "video"
@@ -276,6 +315,8 @@ def _worker():
         try:
             if job.get("mode") == "frame":
                 _run_frame(job)
+            elif job.get("mode") == "remix":
+                _run_remix(job)
             else:
                 _run_job(job)
         except Exception as exc:  # 兜底，避免工作线程退出
@@ -375,6 +416,99 @@ def _run_frame(job):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _run_remix(job):
+    """用上传的图片/视频替换画面，音轨取自源视频。"""
+    cfg = load_config()
+    outdir = cfg.get("outdir") or DEFAULT_CONFIG["outdir"]
+    asset = job.get("asset") or ""
+
+    try:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            job["status"] = "error"
+            job["error"] = "找不到 ffmpeg，请确认已安装并在 PATH 中"
+            return
+        os.makedirs(outdir, exist_ok=True)
+
+        info = probe_media(job.get("source") or "")
+        if not info["acodec"]:
+            job["status"] = "error"
+            job["error"] = "源视频没有音轨"
+            return
+        if job.get("kind") == "video" and not probe_media(asset)["width"]:
+            job["status"] = "error"
+            job["error"] = "素材不是有效的视频"
+            return
+
+        w = info["width"] or 1920
+        h = info["height"] or 1080
+        base = os.path.splitext(os.path.basename(job["source"]))[0]
+        out_path = os.path.join(outdir, f"{base} [换画面].mp4")
+        vf = (f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+              f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
+
+        cmd = [ffmpeg, "-y", "-hide_banner", "-nostats", "-progress", "pipe:1"]
+        if job.get("kind") == "image":
+            cmd += ["-loop", "1", "-framerate", "2", "-i", asset]
+        else:
+            cmd += ["-stream_loop", "-1", "-i", asset]
+        cmd += ["-i", job["source"], "-map", "0:v", "-map", "1:a", "-vf", vf,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+        if job.get("kind") == "image":
+            cmd += ["-r", "2", "-tune", "stillimage"]
+        if info["acodec"] in AUDIO_COPY_OK:
+            cmd += ["-c:a", "copy"]
+        else:
+            cmd += ["-c:a", "aac", "-b:a", "192k"]
+        cmd += ["-shortest", "-movflags", "+faststart", out_path]
+
+        job["status"] = "downloading"
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", env=env,
+        )
+        total = info["duration"]
+        for line in proc.stdout:
+            line = line.strip()
+            m = re.match(r"(?:out_time_us|out_time_ms)=(\d+)", line)
+            if m and total:
+                job["percent"] = min(99.0, round(int(m.group(1)) / 1e6 / total * 100, 1))
+            elif line.startswith("speed="):
+                val = line.split("=", 1)[1]
+                if val and val != "N/A":
+                    job["speed"] = val
+            elif line == "progress=end":
+                job["percent"] = 100.0
+            elif "Error" in line or "Invalid" in line:
+                job["error"] = line[:200]
+
+        code = proc.wait()
+        if code == 0 and os.path.isfile(out_path):
+            job.update(status="done", percent=100.0, speed="",
+                       file=out_path, title=os.path.basename(out_path))
+        else:
+            job["status"] = "error"
+            job["error"] = job["error"] or f"ffmpeg 退出码 {code}"
+            try:
+                if os.path.isfile(out_path):
+                    os.remove(out_path)
+            except OSError:
+                pass
+    finally:
+        # 素材用完即删，目录空了顺手移除
+        try:
+            if asset and os.path.isfile(asset):
+                os.remove(asset)
+        except OSError:
+            pass
+        try:
+            if os.path.isdir(UPLOAD_DIR) and not os.listdir(UPLOAD_DIR):
+                os.rmdir(UPLOAD_DIR)
+        except OSError:
+            pass
+
+
 DL_PAGE = """<!doctype html>
 <meta charset="utf-8">
 <title>{title}</title>
@@ -417,6 +551,52 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
+    def _handle_upload(self):
+        """接收原始二进制素材（文件名放在 X-Filename），流式写盘。"""
+        name = unquote(self.headers.get("X-Filename") or "").strip()
+        ext = os.path.splitext(name)[1].lower()
+        kind = "image" if ext in IMAGE_EXTS else "video" if ext in VIDEO_EXTS else ""
+        if not kind:
+            self._json({"ok": False, "error": "只支持图片（jpg/png/webp/gif）或视频（mp4/mov/mkv/webm）"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0:
+            self._json({"ok": False, "error": "空文件"})
+            return
+        if length > 4 * 1024 ** 3:
+            self._json({"ok": False, "error": "素材超过 4GB"})
+            return
+
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        dest = os.path.join(UPLOAD_DIR, uuid.uuid4().hex[:8] + ext)
+        remaining = length
+        try:
+            with open(dest, "wb") as f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    remaining -= len(chunk)
+        except OSError as exc:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+            self._json({"ok": False, "error": str(exc)})
+            return
+        if remaining > 0:
+            try:
+                os.remove(dest)
+            except OSError:
+                pass
+            self._json({"ok": False, "error": "上传中断"})
+            return
+        self._json({"ok": True, "asset": dest, "kind": kind})
+
     # ---------- GET ----------
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -434,6 +614,25 @@ class Handler(BaseHTTPRequestHandler):
             with _LOCK:
                 jobs = sorted(_JOBS, key=lambda j: j["created"], reverse=True)[:60]
             self._json({"jobs": jobs, "config": load_config(), "port": PORT})
+            return
+
+        if path == "/api/files":
+            outdir = load_config().get("outdir") or DEFAULT_CONFIG["outdir"]
+            files = []
+            try:
+                with os.scandir(outdir) as it:
+                    for entry in it:
+                        if not entry.is_file():
+                            continue
+                        if os.path.splitext(entry.name)[1].lower() not in SOURCE_EXTS:
+                            continue
+                        st = entry.stat()
+                        files.append({"name": entry.name, "path": entry.path,
+                                      "size": st.st_size, "mtime": st.st_mtime})
+            except OSError:
+                pass
+            files.sort(key=lambda f: f["mtime"], reverse=True)
+            self._json({"files": files})
             return
 
         if path == "/api/preview":
@@ -491,7 +690,49 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- POST ----------
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/upload":
+            self._handle_upload()
+            return
         body = self._read_json()
+
+        if path == "/api/remix":
+            src_raw = (body.get("source") or "").strip()
+            asset_raw = (body.get("asset") or "").strip()
+            kind = (body.get("kind") or "").strip()
+            outdir = os.path.realpath(load_config().get("outdir") or DEFAULT_CONFIG["outdir"])
+            src = os.path.realpath(src_raw) if src_raw else ""
+            asset = os.path.realpath(asset_raw) if asset_raw else ""
+            uploads = os.path.realpath(UPLOAD_DIR)
+            if not src or not src.startswith(outdir + os.sep) or not os.path.isfile(src):
+                self._json({"ok": False, "error": "源文件不在保存目录中"})
+                return
+            if not asset or not asset.startswith(uploads + os.sep) or not os.path.isfile(asset):
+                self._json({"ok": False, "error": "素材无效，请重新上传"})
+                return
+            if kind not in ("image", "video"):
+                self._json({"ok": False, "error": "素材类型无效"})
+                return
+            job = {
+                "id": uuid.uuid4().hex[:8],
+                "url": "file://" + src,
+                "title": "换画面 · " + os.path.basename(src),
+                "mode": "remix",
+                "source": src,
+                "asset": asset,
+                "kind": kind,
+                "status": "queued",
+                "percent": 0.0,
+                "speed": "",
+                "file": "",
+                "error": "",
+                "created": time.time(),
+            }
+            with _COND:
+                _JOBS.append(job)
+                _QUEUE.append(job)
+                _COND.notify()
+            self._json({"ok": True, "id": job["id"]})
+            return
 
         if path == "/api/download":
             ids = add_jobs(body.get("urls") or body.get("url") or "", body.get("mode") or "video")

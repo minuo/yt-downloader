@@ -77,6 +77,7 @@
   .bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s ease; }
   .job-meta { display: flex; gap: 10px; color: var(--muted); font-size: 12px; }
   .job-meta .job-state { flex: 1; }
+  .job-act { padding: 2px 8px; font-size: 11px; margin: 0; flex: none; }
   .job[data-status="done"] .bar i { background: var(--ok); }
   .job[data-status="done"] .job-name { color: #cfe9d9; }
   .job[data-status="error"] .bar i { background: var(--err); }
@@ -117,6 +118,20 @@
       <span class="hint" id="cfgHint"></span>
       <button id="add" class="primary">开始下载</button>
     </div>
+  </section>
+
+  <section class="card" id="remixCard">
+    <div class="row" style="margin-top:0">
+      <span class="hint" style="flex:none">音频来源</span>
+      <select id="rmSource" style="flex:1; min-width:0"></select>
+      <button id="rmRefresh">刷新</button>
+    </div>
+    <div class="row">
+      <button id="rmPick">选择图片/视频</button>
+      <span class="hint" id="rmAssetName">未选择素材</span>
+      <button id="rmGo" class="primary">开始合成</button>
+    </div>
+    <div class="hint-line">用所选视频的音轨，替换成你上传的图片/视频画面；素材不足时自动循环，超出音频时自动截断。</div>
   </section>
 
   <section class="card preview" id="preview">
@@ -169,12 +184,15 @@
   </details>
 </main>
 <div class="toast" id="toast"></div>
+<input type="file" id="assetPick" accept="image/*,video/*" hidden>
 
 <script>
 const $ = (id) => document.getElementById(id);
 const listEl = $('jobs');
 const emptyEl = $('empty');
 const nodes = new Map();
+const assetPick = $('assetPick');
+let pickedAsset = null;
 const STATUS = { queued: '排队中', downloading: '下载中', done: '已完成', error: '出错' };
 
 let toastTimer = null;
@@ -302,6 +320,78 @@ $('frameTime').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') captureFrame();
 });
 
+function uploadAsset(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/upload');
+    xhr.setRequestHeader('X-Filename', encodeURIComponent(file.name));
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(Math.round(e.loaded / e.total * 100));
+    };
+    xhr.onload = () => {
+      try { resolve(JSON.parse(xhr.responseText)); }
+      catch (e) { reject(new Error('服务响应异常')); }
+    };
+    xhr.onerror = () => reject(new Error('网络错误'));
+    xhr.send(file);
+  });
+}
+
+assetPick.onchange = () => {
+  const file = assetPick.files && assetPick.files[0];
+  if (!file) return;
+  pickedAsset = file;
+  $('rmAssetName').textContent = file.name + ' · ' + (file.size / 1048576).toFixed(1) + ' MB';
+};
+
+async function loadSources() {
+  const sel = $('rmSource');
+  const keep = sel.value;
+  const data = await api('/api/files');
+  const files = data.files || [];
+  sel.innerHTML = '';
+  if (!files.length) {
+    const o = document.createElement('option');
+    o.value = '';
+    o.textContent = '保存目录里还没有可用文件';
+    sel.appendChild(o);
+    return;
+  }
+  for (const f of files) {
+    const o = document.createElement('option');
+    o.value = f.path;
+    o.textContent = f.name;
+    sel.appendChild(o);
+  }
+  if (keep && files.some((f) => f.path === keep)) sel.value = keep;
+}
+
+$('rmPick').onclick = () => { assetPick.value = ''; assetPick.click(); };
+$('rmRefresh').onclick = () => loadSources().then(() => toast('文件列表已刷新'));
+
+$('rmGo').onclick = async () => {
+  const source = $('rmSource').value;
+  if (!source) { toast('请选择音频来源'); return; }
+  if (!pickedAsset) { toast('请先选择图片或视频素材'); return; }
+  const file = pickedAsset;
+  $('rmGo').disabled = true;
+  toast('正在上传素材 0%');
+  try {
+    const up = await uploadAsset(file, (p) => toast('正在上传素材 ' + p + '%'));
+    if (!up.ok) throw new Error(up.error || '上传失败');
+    const r = await api('/api/remix', { source, asset: up.asset, kind: up.kind });
+    if (!r.ok) throw new Error(r.error || '提交失败');
+    toast('已加入合成任务');
+    pickedAsset = null;
+    $('rmAssetName').textContent = '未选择素材';
+    refresh();
+  } catch (e) {
+    toast('合成失败：' + e.message);
+  } finally {
+    $('rmGo').disabled = false;
+  }
+};
+
 function makeCard() {
   const el = document.createElement('div');
   el.className = 'job';
@@ -310,11 +400,26 @@ function makeCard() {
     '<div class="job-body">' +
       '<div class="job-top"><span class="badge"></span><span class="job-name"></span><span class="job-pct"></span></div>' +
       '<div class="bar"><i></i></div>' +
-      '<div class="job-meta"><span class="job-state"></span><span class="job-speed"></span></div>' +
+      '<div class="job-meta"><span class="job-state"></span><span class="job-speed"></span>' +
+        '<button class="job-act" hidden title="用自己提供的图片或视频替换画面，保留原音轨">换画面</button></div>' +
     '</div>';
+  el.querySelector('.job-act').onclick = () => {
+    const job = el.__job;
+    if (!job || !job.file) return;
+    const sel = $('rmSource');
+    if (![...sel.options].some((o) => o.value === job.file)) {
+      const o = document.createElement('option');
+      o.value = job.file;
+      o.textContent = job.title || job.file;
+      sel.appendChild(o);
+    }
+    sel.value = job.file;
+    $('remixCard').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
   el.querySelector('.thumb').onclick = async () => {
     const job = el.__job;
     if (!job) return;
+    if (job.mode === 'remix') return;
     if (job.mode === 'frame' && job.status === 'done' && job.file) {
       window.open('/api/card-thumb?id=' + encodeURIComponent(job.id), '_blank');
       return;
@@ -329,7 +434,10 @@ function updateCard(el, job) {
   el.dataset.status = job.status;
   el.__job = job;
   el.querySelector('.badge').textContent =
-    job.mode === 'audio' ? '音频' : job.mode === 'frame' ? '截帧' : '视频';
+    job.mode === 'audio' ? '音频' : job.mode === 'frame' ? '截帧'
+      : job.mode === 'remix' ? '换画面' : '视频';
+  el.querySelector('.job-act').hidden =
+    !(job.status === 'done' && job.file && job.mode !== 'frame');
 
   const img = el.querySelector('.thumb');
   const info = thumbCache.get(job.url);
@@ -347,7 +455,7 @@ function updateCard(el, job) {
       img.src = '/api/thumb?src=' + encodeURIComponent(info.thumbnail);
       img.classList.add('on');
     }
-  } else if (!info) {
+  } else if (!info && /^https?:/i.test(job.url)) {
     ensureThumb(job);
   }
 
@@ -357,8 +465,9 @@ function updateCard(el, job) {
   el.querySelector('.job-pct').textContent =
     job.status === 'done' ? '' : Math.round(job.percent || 0) + '%';
   el.querySelector('.bar i').style.width = (job.percent || 0) + '%';
-  el.querySelector('.job-state').textContent =
-    (STATUS[job.status] || job.status) + (job.error ? '：' + job.error : '');
+  const state = job.mode === 'remix' && job.status === 'downloading'
+    ? '处理中' : (STATUS[job.status] || job.status);
+  el.querySelector('.job-state').textContent = state + (job.error ? '：' + job.error : '');
   el.querySelector('.job-speed').textContent = job.speed || '';
 }
 
@@ -375,10 +484,14 @@ function render(jobs) {
 }
 
 let cfgLoaded = false;
+let doneSig = '';
 async function refresh() {
   try {
     const data = await api('/api/jobs');
     render(data.jobs);
+    const sig = data.jobs.filter((j) => j.mode === 'remix' && j.status === 'done')
+                         .map((j) => j.id).join(',');
+    if (sig !== doneSig) { doneSig = sig; loadSources().catch(() => {}); }
     $('cfgHint').textContent = data.config.proxy ? '代理 ' + data.config.proxy : '直连';
     $('portHint').textContent = '127.0.0.1:' + data.port;
     if (!cfgLoaded) {
@@ -465,6 +578,7 @@ $('quit').onclick = async () => {
 };
 
 refresh();
+loadSources().catch(() => {});
 setInterval(refresh, 1000);
 </script>
 </body>

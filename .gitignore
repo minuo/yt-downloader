@@ -1,5 +1,6 @@
 __pycache__/
 downloads/
+uploads/
 config.json
 .screenshots/
 *cookies*.txt
