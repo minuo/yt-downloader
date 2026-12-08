@@ -557,7 +557,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/open":
             outdir = load_config().get("outdir") or DEFAULT_CONFIG["outdir"]
             os.makedirs(outdir, exist_ok=True)
-            os.startfile(outdir)
+            if os.name == "nt":
+                os.startfile(outdir)
+            else:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", outdir])
             self._json({"ok": True})
             return
 
